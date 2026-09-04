@@ -1,0 +1,6 @@
+{
+  "name": "Physics by Manju Mam",
+  "description": "Learn Physics. Understand the Concept. Master the Application. An intelligent, adaptive Physics education platform from classroom to space.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
