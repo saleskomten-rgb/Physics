@@ -43,16 +43,68 @@ interface AITutorViewProps {
   initialImagePrompt?: boolean;
 }
 
-// Helper to clean any technical visual generation text or artifact strings
+// Helper to extract text recursively from ReactMarkdown children for equation detection
+function getMarkdownNodeText(children: any): string {
+  if (typeof children === 'string') return children;
+  if (Array.isArray(children)) {
+    return children
+      .map((c) =>
+        typeof c === 'string'
+          ? c
+          : c?.props?.children
+          ? getMarkdownNodeText(c.props.children)
+          : ''
+      )
+      .join('');
+  }
+  return '';
+}
+
+// Helper to determine if a rendered paragraph is an equation block that should have dedicated visual separation
+function isEquationBlock(children: any): boolean {
+  const t = getMarkdownNodeText(children).trim();
+  return (
+    (t.startsWith('$$') && (t.endsWith('$$') || t.endsWith('$$.') || t.endsWith('$$,'))) ||
+    (t.startsWith('\\[') && (t.endsWith('\\]') || t.endsWith('\\].') || t.endsWith('\\],'))) ||
+    /^\[equations?\][.,]?$/i.test(t) ||
+    t.startsWith('\\boxed')
+  );
+}
+
+// Helper to clean technical artifacts and format logical steps into visually separated blocks
 function cleanResponseText(text: string): string {
   if (!text) return '';
-  return text
+  let res = text
     .replace(/\[?svgPhysics[^\]\n]*\]?/gi, '')
     .replace(/\[?PPT Concept[^\]\n]*\]?/gi, '')
     .replace(/\[?diagramCode[^\]\n]*\]?/gi, '')
     .replace(/\[?renderDiagram[^\]\n]*\]?/gi, '')
-    .replace(/```svg[\s\S]*?```/gi, '')
-    .trim();
+    .replace(/```svg[\s\S]*?```/gi, '');
+
+  res = res.replace(/\r\n/g, '\n');
+
+  // Ensure major section headings (###, ##, #) have blank line separation
+  res = res.replace(/([^\n])\n(#{1,4}\s+[^\n]+)/g, '$1\n\n$2');
+  res = res.replace(/(#{1,4}\s+[^\n]+)\n([^\n#])/g, '$1\n\n$2');
+
+  // Separate numbered step titles (e.g. "1. Deriving the Equations of Motion") from following text
+  // so subsequent lines do not get swallowed into an unformatted continuous block
+  res = res.replace(/^(\d+\.\s+[^\n]+)\n([^\n\d])/gm, '$1\n\n$2');
+
+  // Separate display equations and placeholders from preceding text/labels on the same line
+  res = res.replace(/([^\n])\s*(\$\$[\s\S]*?\$\$)/g, '$1\n\n$2');
+  res = res.replace(/([^\n])\s*(\\\[[\s\S]*?\\\])/g, '$1\n\n$2');
+  res = res.replace(/([^\n])\s*(\[(?:equation|equations)\])/gi, '$1\n\n$2');
+
+  // Separate equations and placeholders from subsequent text/clauses on the same line
+  res = res.replace(/(\$\$[\s\S]*?\$\$)([.,]?)\s+([A-Za-z\u0900-\u097F][^\n]*)/g, '$1$2\n\n$3');
+  res = res.replace(/(\\\[[\s\S]*?\\\])([.,]?)\s+([A-Za-z\u0900-\u097F][^\n]*)/g, '$1$2\n\n$3');
+  res = res.replace(/(\[(?:equation|equations)\])([.,]?)\s+([A-Za-z\u0900-\u097F][^\n]*)/gi, '$1$2\n\n$3');
+
+  // Normalize excessive consecutive newlines down to clean double newlines
+  res = res.replace(/\n{3,}/g, '\n\n');
+
+  return res.trim();
 }
 
 // Helper to detect if a message should render a Physics Visual Diagram
@@ -65,6 +117,9 @@ function detectPhysicsVisualType(text: string, intent?: string): PhysicsDiagramT
     lower.includes('magnetic flux') ||
     lower.includes('induced emf') ||
     lower.includes('dynamo') ||
+    lower.includes('विद्युत चुंबकीय') ||
+    lower.includes('प्रेरण') ||
+    lower.includes('फ्लक्स') ||
     (lower.includes('magnet') && lower.includes('coil'))
   ) {
     return 'emi';
@@ -75,7 +130,8 @@ function detectPhysicsVisualType(text: string, intent?: string): PhysicsDiagramT
     lower.includes('launch angle') ||
     lower.includes('horizontal range') ||
     lower.includes('maximum height') ||
-    lower.includes('parabolic')
+    lower.includes('parabolic') ||
+    lower.includes('प्रक्षेप्य')
   ) {
     return 'projectile';
   }
@@ -259,6 +315,7 @@ export const AITutorView: React.FC<AITutorViewProps> = ({
       .replace(/\\frac\{([^}]+)\}\{([^}]+)\}/g, '$1 over $2');
 
     const utterance = new SpeechSynthesisUtterance(cleanText);
+    utterance.lang = user.preferredLanguage === 'Hindi' ? 'hi-IN' : 'en-IN';
     utterance.rate = 1.0;
     utterance.pitch = 1.05;
 
@@ -523,17 +580,31 @@ export const AITutorView: React.FC<AITutorViewProps> = ({
                     <ReactMarkdown
                       components={{
                         h1: ({ node, ...props }) => (
-                          <h1 className="text-lg sm:text-xl font-extrabold text-white mt-4 mb-2 pb-1 border-b border-slate-800" {...props} />
+                          <h1 className="text-lg sm:text-xl font-extrabold text-white mt-6 mb-3 pb-2 border-b border-slate-800 tracking-tight" {...props} />
                         ),
                         h2: ({ node, ...props }) => (
-                          <h2 className="text-base sm:text-lg font-bold text-amber-300 mt-4 mb-2" {...props} />
+                          <h2 className="text-base sm:text-lg font-bold text-amber-300 mt-6 mb-3 pb-1 border-b border-slate-800/80" {...props} />
                         ),
                         h3: ({ node, ...props }) => (
-                          <h3 className="text-sm sm:text-base font-bold text-amber-300 mt-4 mb-2 flex items-center gap-1.5" {...props} />
+                          <h3 className="text-sm sm:text-base font-bold text-amber-300 mt-5 mb-2.5 flex items-center gap-1.5" {...props} />
                         ),
-                        p: ({ node, ...props }) => (
-                          <p className="leading-relaxed text-slate-300 mb-3" {...props} />
+                        h4: ({ node, ...props }) => (
+                          <h4 className="text-xs sm:text-sm font-semibold text-amber-200/90 mt-4 mb-2" {...props} />
                         ),
+                        p: ({ node, children, ...props }) => {
+                          if (isEquationBlock(children)) {
+                            return (
+                              <div className="my-3.5 px-4 py-3 bg-slate-900/90 border border-slate-800/90 rounded-xl font-mono text-amber-300 text-xs sm:text-sm overflow-x-auto shadow-inner tracking-wide flex items-center justify-center text-center">
+                                {children}
+                              </div>
+                            );
+                          }
+                          return (
+                            <p className="leading-relaxed text-slate-300 my-2.5" {...props}>
+                              {children}
+                            </p>
+                          );
+                        },
                         strong: ({ node, ...props }) => (
                           <strong className="text-amber-200 font-bold" {...props} />
                         ),
@@ -541,13 +612,19 @@ export const AITutorView: React.FC<AITutorViewProps> = ({
                           <code className="bg-slate-900 text-amber-300 px-2 py-0.5 rounded-md font-mono text-xs sm:text-sm border border-slate-800 inline-block my-0.5" {...props} />
                         ),
                         ul: ({ node, ...props }) => (
-                          <ul className="list-disc list-inside space-y-1.5 pl-2 my-2 text-slate-300" {...props} />
+                          <ul className="list-disc list-inside space-y-1.5 my-2.5 pl-2 text-slate-300" {...props} />
                         ),
                         ol: ({ node, ...props }) => (
-                          <ol className="list-decimal list-inside space-y-1.5 pl-2 my-2 text-slate-300" {...props} />
+                          <ol className="list-decimal list-inside space-y-2.5 my-3 pl-1 font-semibold text-slate-100 text-sm sm:text-base" {...props} />
+                        ),
+                        li: ({ node, ...props }) => (
+                          <li className="leading-relaxed text-slate-200 py-1 font-normal" {...props} />
+                        ),
+                        hr: ({ node, ...props }) => (
+                          <hr className="my-6 border-slate-800/80" {...props} />
                         ),
                         blockquote: ({ node, ...props }) => (
-                          <blockquote className="border-l-4 border-amber-500 pl-4 py-1 my-3 bg-amber-500/5 rounded-r-xl text-slate-300 italic text-xs sm:text-sm" {...props} />
+                          <blockquote className="border-l-4 border-amber-500 pl-4 py-2 my-3.5 bg-amber-500/5 rounded-r-xl text-slate-300 italic text-xs sm:text-sm" {...props} />
                         ),
                       }}
                     >
@@ -698,7 +775,13 @@ export const AITutorView: React.FC<AITutorViewProps> = ({
             type="text"
             value={inputText}
             onChange={(e) => setInputText(e.target.value)}
-            placeholder="Ask anything about Physics... e.g., 'Samajh nahi aaya' or 'Iska formula kya hai?'"
+            placeholder={
+              user.preferredLanguage === 'Hindi'
+                ? "भौतिकी के बारे में कुछ भी पूछें... जैसे 'फैराडे का नियम क्या है?'"
+                : user.preferredLanguage === 'English'
+                ? "Ask anything about Physics... e.g., 'Explain Faraday's Law'"
+                : "Ask anything about Physics... e.g., 'Samajh nahi aaya' or 'Iska formula kya hai?'"
+            }
             className="flex-1 bg-slate-900 border border-slate-800 hover:border-slate-700 focus:border-amber-500 rounded-2xl px-4 py-3 text-xs sm:text-sm text-slate-100 placeholder-slate-500 focus:outline-none transition shadow-inner"
           />
 

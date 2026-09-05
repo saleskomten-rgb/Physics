@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { Navbar } from './components/Navbar';
 import { Sidebar } from './components/Sidebar';
 import { MobileNav } from './components/MobileNav';
@@ -16,11 +16,7 @@ import { ResearchSpaceView } from './views/ResearchSpaceView';
 import { StudentProgressView } from './views/StudentProgressView';
 import { TeacherDashboardView } from './views/TeacherDashboardView';
 
-import {
-  DEFAULT_STUDENT_PROFILE,
-  DEFAULT_TEACHER_PROFILE,
-  INITIAL_LEARNING_STATE,
-} from './data/physicsData';
+import { INITIAL_LEARNING_STATE } from './data/physicsData';
 import {
   UserProfile,
   ChatMessage,
@@ -29,14 +25,31 @@ import {
   TeachingLevel,
   TeachingStyle,
 } from './types';
-import { X, Sparkles, BookOpen, Calculator, FlaskConical, HelpCircle, Telescope, UserCheck } from 'lucide-react';
+import { X, Sparkles, AlertCircle } from 'lucide-react';
 
 export function App() {
-  const [user, setUser] = useState<UserProfile>(DEFAULT_STUDENT_PROFILE);
+  const [user, setUser] = useState<UserProfile | null>(null);
+  const [isAuthChecking, setIsAuthChecking] = useState(true);
+  const [roleRestrictedNotice, setRoleRestrictedNotice] = useState<string | null>(null);
+
   const [learningState, setLearningState] = useState<StudentLearningState>(INITIAL_LEARNING_STATE);
   const [activeView, setActiveView] = useState<string>('dashboard');
   const [isAuthOpen, setIsAuthOpen] = useState(false);
+  const [isAdminLoginRevealed, setIsAdminLoginRevealed] = useState(false);
   const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false);
+
+  // Discreet 3-click logo detection for Admin login UI discovery
+  const logoClicksRef = useRef<number[]>([]);
+  const handleLogoTripleClick = () => {
+    const now = Date.now();
+    const recent = [...logoClicksRef.current.filter((t) => now - t < 1500), now];
+    logoClicksRef.current = recent;
+    if (recent.length >= 3) {
+      logoClicksRef.current = [];
+      setIsAdminLoginRevealed(true);
+      setIsAuthOpen(true);
+    }
+  };
 
   // Chat State
   const [messages, setMessages] = useState<ChatMessage[]>([]);
@@ -44,7 +57,82 @@ export function App() {
   const [initialAiQuery, setInitialAiQuery] = useState<string | undefined>(undefined);
   const [initialImagePrompt, setInitialImagePrompt] = useState(false);
 
+  // 1. Session Verification on Load
+  useEffect(() => {
+    const token = localStorage.getItem('physics_auth_token');
+    if (!token) {
+      setUser(null);
+      setIsAuthChecking(false);
+      setIsAuthOpen(true);
+      return;
+    }
+
+    fetch('/api/auth/me', {
+      headers: { Authorization: `Bearer ${token}` },
+    })
+      .then((res) => {
+        if (!res.ok) throw new Error('Session invalid or expired');
+        return res.json();
+      })
+      .then((data) => {
+        setUser(data.user);
+        if (data.user.role === 'teacher' || data.user.role === 'admin') {
+          setActiveView('teacher-dashboard');
+        }
+      })
+      .catch(() => {
+        localStorage.removeItem('physics_auth_token');
+        setUser(null);
+        setIsAuthOpen(true);
+      })
+      .finally(() => {
+        setIsAuthChecking(false);
+      });
+  }, []);
+
+  // Strict URL & Direct Navigation parameter verification
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const viewParam = params.get('view') || window.location.hash.replace('#', '');
+    if (viewParam === 'admin' || viewParam === 'admin-dashboard') {
+      if (!user || user.role !== 'admin') {
+        setRoleRestrictedNotice('Access Denied: Administrator area requires authorized Admin credentials.');
+        setActiveView('dashboard');
+        return;
+      }
+      setActiveView('teacher-dashboard');
+    }
+  }, [user]);
+
+  // 2. Protected Navigation with Role Security
   const handleNavigate = (view: string, extraData?: any) => {
+    if (!user) {
+      setIsAuthOpen(true);
+      return;
+    }
+
+    // Role-based access enforcement: Student accounts cannot access Teacher/Admin areas
+    if (
+      (view.startsWith('teacher') || view === 'admin' || view === 'admin-dashboard') &&
+      user.role !== 'teacher' &&
+      user.role !== 'admin'
+    ) {
+      setRoleRestrictedNotice(
+        'Access Restricted: Teacher LMS requires an authorized Teacher or Admin account. Your current verified account role is Student.'
+      );
+      setIsMobileMenuOpen(false);
+      return;
+    }
+
+    if ((view === 'admin' || view === 'admin-dashboard') && user.role !== 'admin') {
+      setRoleRestrictedNotice(
+        'Access Restricted: Administrator area requires authorized Admin credentials.'
+      );
+      setIsMobileMenuOpen(false);
+      return;
+    }
+
+    setRoleRestrictedNotice(null);
     setActiveView(view);
     setIsMobileMenuOpen(false);
 
@@ -63,6 +151,11 @@ export function App() {
     imageUrl?: string,
     options?: { level?: TeachingLevel; style?: TeachingStyle }
   ) => {
+    if (!user) {
+      setIsAuthOpen(true);
+      return;
+    }
+
     const userMsg: ChatMessage = {
       id: `msg_${Date.now()}`,
       sender: 'student',
@@ -76,9 +169,13 @@ export function App() {
     setIsAiLoading(true);
 
     try {
+      const token = localStorage.getItem('physics_auth_token');
       const res = await fetch('/api/chat', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
         body: JSON.stringify({
           message: text,
           history: updatedMessages,
@@ -88,6 +185,8 @@ export function App() {
           style: options?.style || 'Conceptual',
           teachingStyle: options?.style || 'Conceptual',
           studentProfile: user,
+          preferredLanguage: user.preferredLanguage,
+          language: user.preferredLanguage,
         }),
       });
 
@@ -96,8 +195,15 @@ export function App() {
       }
 
       const data = await res.json();
-      const responseText = data.text || data.content || data.derivation || data.solution || "Let's explore this Physics concept together!";
-      
+      const responseText =
+        data.text ||
+        data.content ||
+        data.derivation ||
+        data.solution ||
+        (user.preferredLanguage === 'Hindi'
+          ? 'आइए मिलकर इस भौतिकी अवधारणा को समझते हैं!'
+          : "Let's explore this Physics concept together!");
+
       const aiMsg: ChatMessage = {
         id: `ai_${Date.now()}`,
         sender: 'ai',
@@ -113,13 +219,15 @@ export function App() {
       setMessages((prev) => [...prev, aiMsg]);
     } catch (err) {
       console.error('AI Tutor request failed:', err);
-      // Helpful fallback response that explains the concept gracefully
       setMessages((prev) => [
         ...prev,
         {
           id: `ai_fallback_${Date.now()}`,
           sender: 'ai',
-          text: `### 👩‍🏫 Physics Tutor\n\nI'm ready to help you with **"${text}"**! Let's break this down step-by-step with formulas, derivations, and real-life examples.\n\nPlease ask again or try selecting a topic below!`,
+          text:
+            user.preferredLanguage === 'Hindi'
+              ? `### 👩‍🏫 भौतिकी शिक्षिका — मंजू मैम\n\nनमस्ते विद्यार्थी! मैं **"${text}"** को समझाने के लिए तैयार हूँ। चलिए इसे संकल्पनाओं, सूत्रों और वास्तविक जीवन के उदाहरणों के साथ चरणबद्ध रूप से समझते हैं।`
+              : `### 👩‍🏫 Physics Tutor\n\nI'm ready to help you with **"${text}"**! Let's break this down step-by-step with formulas, derivations, and real-life examples.\n\nPlease ask again or try selecting a topic below!`,
           timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
         },
       ]);
@@ -129,26 +237,93 @@ export function App() {
   };
 
   const handleLanguageChange = (lang: LanguagePreference) => {
-    setUser((prev) => ({ ...prev, preferredLanguage: lang }));
+    if (!user) return;
+    setUser((prev) => (prev ? { ...prev, preferredLanguage: lang } : null));
+    const token = localStorage.getItem('physics_auth_token');
+    if (token) {
+      fetch('/api/auth/language', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ preferredLanguage: lang }),
+      }).catch(() => {});
+    }
   };
 
-  const handleSwitchRole = (role: 'student' | 'teacher' | 'admin') => {
-    if (role === 'teacher') {
-      setUser(DEFAULT_TEACHER_PROFILE);
+  // 3. Role Security Enforcement
+  const handleSwitchRole = (targetRole: 'student' | 'teacher' | 'admin') => {
+    if (!user) {
+      setIsAuthOpen(true);
+      return;
+    }
+
+    // Role switching UI does not itself grant permissions.
+    // Enforce against user's actual authenticated role:
+    if (targetRole === 'admin') {
+      if (user.role !== 'admin') {
+        setRoleRestrictedNotice(
+          `Access Restricted: Only authenticated Admin accounts can enter Admin mode. You are signed in with role: ${user.role}.`
+        );
+        return;
+      }
+      setRoleRestrictedNotice(null);
       setActiveView('teacher-dashboard');
-    } else {
-      setUser(DEFAULT_STUDENT_PROFILE);
+      return;
+    }
+
+    if (targetRole === 'teacher') {
+      if (user.role !== 'teacher' && user.role !== 'admin') {
+        setRoleRestrictedNotice(
+          'Access Restricted: Teacher LMS requires an authorized Teacher account. Your current account role is Student.'
+        );
+        return;
+      }
+      setRoleRestrictedNotice(null);
+      setActiveView('teacher-dashboard');
+      return;
+    }
+
+    if (targetRole === 'student') {
+      // Teachers and Admins can switch perspective to Student View
+      setRoleRestrictedNotice(null);
       setActiveView('dashboard');
     }
   };
 
-  const handleLogin = (profile: UserProfile) => {
+  // 4. Login & Session Setup
+  const handleLogin = (profile: UserProfile, token: string) => {
     setUser(profile);
-    if (profile.role === 'teacher') {
+    setRoleRestrictedNotice(null);
+    setIsAuthOpen(false);
+    setIsAdminLoginRevealed(false);
+    if (profile.role === 'teacher' || profile.role === 'admin') {
       setActiveView('teacher-dashboard');
     } else {
       setActiveView('dashboard');
     }
+  };
+
+  // 5. Logout & Session Invalidation
+  const handleLogout = async () => {
+    const token = localStorage.getItem('physics_auth_token');
+    if (token) {
+      try {
+        await fetch('/api/auth/logout', {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${token}` },
+        });
+      } catch (e) {
+        // ignore
+      }
+    }
+    localStorage.removeItem('physics_auth_token');
+    setUser(null);
+    setRoleRestrictedNotice(null);
+    setIsAdminLoginRevealed(false);
+    setActiveView('dashboard');
+    setIsAuthOpen(true);
   };
 
   const handleQuizCompleted = (score: number, total: number, topic: string) => {
@@ -165,18 +340,113 @@ export function App() {
     });
   };
 
+  // Loading Session State
+  if (isAuthChecking) {
+    return (
+      <div className="min-h-screen bg-slate-950 flex flex-col items-center justify-center p-4 text-slate-200">
+        <Sparkles className="w-8 h-8 text-amber-400 animate-pulse mb-3" />
+        <p className="text-sm font-semibold tracking-wide">Physics by Manju Mam</p>
+        <p className="text-xs text-slate-400 mt-1">Verifying secure authentication...</p>
+      </div>
+    );
+  }
+
+  // Protected Access: If not authenticated, require authentication before accessing application
+  if (!user) {
+    return (
+      <div className="min-h-screen bg-slate-950 text-slate-100 flex flex-col font-sans selection:bg-amber-500 selection:text-slate-950">
+        <header className="bg-slate-900 border-b border-slate-800 px-4 py-3 flex items-center justify-between">
+          <div
+            onClick={handleLogoTripleClick}
+            className="flex items-center gap-2.5 cursor-pointer select-none group"
+            title="Physics by Manju Mam"
+          >
+            <div className="w-8 h-8 rounded-lg bg-gradient-to-tr from-amber-500 to-indigo-600 flex items-center justify-center shadow group-hover:scale-105 transition-transform">
+              <Sparkles className="w-4 h-4 text-white" />
+            </div>
+            <div>
+              <span className="font-bold text-sm sm:text-base text-white">Physics by Manju Mam</span>
+              <span className="hidden sm:inline-block ml-2 text-[10px] uppercase font-semibold px-2 py-0.5 rounded-full bg-amber-500/10 text-amber-300 border border-amber-500/20">
+                Classroom to Space
+              </span>
+            </div>
+          </div>
+          <button
+            onClick={() => setIsAuthOpen(true)}
+            className="px-3.5 py-1.5 rounded-xl bg-gradient-to-r from-amber-500 to-orange-500 hover:from-amber-400 hover:to-orange-400 text-slate-950 text-xs font-bold transition shadow"
+          >
+            Sign In / Register
+          </button>
+        </header>
+
+        <div className="flex-1 flex flex-col items-center justify-center p-6 text-center max-w-lg mx-auto">
+          <div
+            onClick={handleLogoTripleClick}
+            className="w-16 h-16 rounded-2xl bg-amber-500/10 border border-amber-500/30 flex items-center justify-center mx-auto mb-4 shadow-xl shadow-amber-500/10 cursor-pointer hover:scale-105 transition-transform"
+            title="Physics by Manju Mam"
+          >
+            <Sparkles className="w-8 h-8 text-amber-400" />
+          </div>
+          <h1 className="text-2xl sm:text-3xl font-extrabold text-white tracking-tight mb-2">
+            Physics by Manju Mam
+          </h1>
+          <p className="text-xs sm:text-sm text-slate-400 leading-relaxed mb-6">
+            Welcome to the AI Physics learning platform. Please sign in with your Mobile number or Email address to access the curriculum, AI Tutor, numerical solver, and virtual lab.
+          </p>
+          <button
+            onClick={() => setIsAuthOpen(true)}
+            className="px-6 py-2.5 rounded-xl bg-gradient-to-r from-amber-500 to-orange-500 hover:from-amber-400 hover:to-orange-400 text-slate-950 font-bold text-xs shadow-lg shadow-amber-500/20 transition flex items-center gap-2"
+          >
+            <Sparkles className="w-4 h-4" />
+            <span>Sign In to Continue</span>
+          </button>
+        </div>
+
+        <AuthModal
+          isOpen={isAuthOpen}
+          onClose={() => {}}
+          onLogin={handleLogin}
+          isDismissible={false}
+          isAdminRevealed={isAdminLoginRevealed}
+          onAdminRevealedChange={setIsAdminLoginRevealed}
+        />
+      </div>
+    );
+  }
+
   return (
     <div className="min-h-screen bg-slate-950 text-slate-100 flex flex-col font-sans selection:bg-amber-500 selection:text-slate-950">
       {/* Top Navbar */}
       <Navbar
         user={user}
         onOpenAuth={() => setIsAuthOpen(true)}
+        onLogout={handleLogout}
         onSwitchRole={handleSwitchRole}
         onLanguageChange={handleLanguageChange}
         currentStreak={learningState.learningStreakDays}
         activeView={activeView}
         onNavigate={handleNavigate}
+        onRevealAdminLogin={() => {
+          setIsAdminLoginRevealed(true);
+          setIsAuthOpen(true);
+        }}
       />
+
+      {/* Role Restriction Banner */}
+      {roleRestrictedNotice && (
+        <div className="bg-rose-950/90 border-b border-rose-800/80 px-4 py-2.5 flex items-center justify-between text-xs text-rose-200">
+          <div className="flex items-center gap-2">
+            <AlertCircle className="w-4 h-4 text-rose-400 shrink-0" />
+            <span>{roleRestrictedNotice}</span>
+          </div>
+          <button
+            onClick={() => setRoleRestrictedNotice(null)}
+            className="p-1 rounded text-rose-400 hover:text-white"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
 
       {/* Main Workspace Layout */}
       <div className="flex-1 flex overflow-hidden">
@@ -187,8 +457,14 @@ export function App() {
           userRole={user.role}
         />
 
-        {/* Dynamic Main View Content Area */}
-        <main className="flex-1 overflow-y-auto p-4 sm:p-6 lg:p-8 pb-20 lg:pb-8">
+        {/* Dynamic Main View Content Area (Issue D layout fix: avoid accidental double scrollbar) */}
+        <main
+          className={`flex-1 ${
+            activeView === 'ai-tutor'
+              ? 'overflow-hidden flex flex-col p-2 sm:p-4 pb-20 lg:pb-4'
+              : 'overflow-y-auto p-3 sm:p-6 lg:p-8 pb-20 lg:pb-8'
+          }`}
+        >
           {activeView === 'dashboard' && (
             <StudentDashboard
               user={user}
@@ -260,7 +536,10 @@ export function App() {
             />
           )}
 
-          {(activeView === 'teacher-dashboard' || activeView === 'teacher-courses' || activeView === 'teacher-questions' || activeView === 'teacher-quizzes') && (
+          {(activeView === 'teacher-dashboard' ||
+            activeView === 'teacher-courses' ||
+            activeView === 'teacher-questions' ||
+            activeView === 'teacher-quizzes') && (
             <TeacherDashboardView
               user={user}
               onAskAI={handleAskAIFromAnywhere}
@@ -306,7 +585,9 @@ export function App() {
                   { id: 'quizzes', label: 'Quiz & Assessment' },
                   { id: 'research', label: 'Research & Space' },
                   { id: 'progress', label: 'My Progress' },
-                  { id: 'teacher-dashboard', label: 'Teacher LMS' },
+                  ...(user.role === 'teacher' || user.role === 'admin'
+                    ? [{ id: 'teacher-dashboard', label: 'Teacher LMS' }]
+                    : []),
                 ].map((item) => (
                   <button
                     key={item.id}
@@ -327,11 +608,11 @@ export function App() {
               <button
                 onClick={() => {
                   setIsMobileMenuOpen(false);
-                  setIsAuthOpen(true);
+                  handleLogout();
                 }}
-                className="w-full py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-bold transition"
+                className="w-full py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-rose-400 text-xs font-bold transition"
               >
-                Switch Profile / Login
+                Log Out
               </button>
             </div>
           </div>
@@ -343,8 +624,12 @@ export function App() {
         isOpen={isAuthOpen}
         onClose={() => setIsAuthOpen(false)}
         onLogin={handleLogin}
+        isDismissible={user !== null}
+        isAdminRevealed={isAdminLoginRevealed}
+        onAdminRevealedChange={setIsAdminLoginRevealed}
       />
     </div>
   );
 }
+
 export default App;

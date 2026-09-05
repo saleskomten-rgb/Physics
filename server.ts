@@ -1,6 +1,7 @@
-import express, { Request, Response } from 'express';
+import express, { Request, Response, NextFunction } from 'express';
 import path from 'path';
 import dotenv from 'dotenv';
+import crypto from 'crypto';
 import { GoogleGenAI } from '@google/genai';
 
 dotenv.config();
@@ -34,8 +35,8 @@ function getAIClient(): GoogleGenAI | null {
 // Supported model cascade for high-performance physics tutoring
 const TUTOR_MODELS = [
   'gemini-3.1-flash-lite',
-  'gemini-3.6-flash',
-  'gemini-3.7-flash',
+  'gemini-3.8-flash',
+  'gemini-flash-latest',
 ];
 
 async function safeGenerateContent(
@@ -130,12 +131,50 @@ function buildSystemPrompt(params: {
   };
   teachingLevel?: number;
   teachingStyle?: string;
+  preferredLanguage?: string;
+  language?: string;
 }) {
   const profile = params.studentProfile || {};
   const context = params.currentContext || {};
-  const lang = profile.preferredLanguage || 'Hinglish';
+  const lang = params.preferredLanguage || params.language || profile.preferredLanguage || 'Hinglish';
   const level = Number(params.teachingLevel) || 2;
   const style = params.teachingStyle || 'Conceptual';
+
+  let languageDirective = '';
+  if (lang === 'Hindi') {
+    languageDirective = `
+==================================================================
+CRITICAL DIRECTIVE: MANDATORY HINDI (DEVANAGARI SCRIPT) LANGUAGE
+==================================================================
+THE STUDENT HAS SELECTED HINDI AS THEIR PREFERRED LANGUAGE.
+YOU MUST WRITE YOUR ENTIRE RESPONSE IN NATURAL, FLUENT HINDI USING DEVANAGARI SCRIPT (देवनागरी लिपि).
+- Even if the student asks in English or Hinglish, or if the conversation history has English, YOUR RESPONSE MUST BE IN NATURAL HINDI IN DEVANAGARI SCRIPT.
+- Do NOT use Roman/English script for Hindi sentences (no Hinglish).
+- Opening greeting: "नमस्ते ${profile.name || 'विद्यार्थी'} 👋"
+- All conceptual explanations, physical mechanisms, intuition, analogies, step-by-step reasoning, headings, and check questions MUST be written in Devanagari Hindi.
+- Standard scientific terms can include their English equivalent in brackets if helpful (e.g., "विद्युत चुम्बकीय प्रेरण (Electromagnetic Induction)", "चुंबकीय फ्लक्स (Magnetic Flux)").
+- Standard scientific formulas, equations, variable symbols (e.g. F = ma, ℰ = -N dΦ/dt, B, A, θ), and SI units (Tesla, Weber, m/s², kg, V) remain in standard scientific notation.`;
+  } else if (lang === 'English') {
+    languageDirective = `
+==================================================================
+CRITICAL DIRECTIVE: MANDATORY ENGLISH LANGUAGE
+==================================================================
+THE STUDENT HAS SELECTED ENGLISH AS THEIR PREFERRED LANGUAGE.
+YOU MUST WRITE YOUR ENTIRE RESPONSE IN CLEAR, ENGAGING, ACADEMIC ENGLISH.
+- Even if the student asks in another language, YOUR RESPONSE MUST BE IN ENGLISH.
+- Opening greeting: "Hello ${profile.name || 'Student'} 👋"
+- All explanations, intuition, and questions must be in English.`;
+  } else {
+    languageDirective = `
+==================================================================
+CRITICAL DIRECTIVE: MANDATORY HINGLISH LANGUAGE
+==================================================================
+THE STUDENT HAS SELECTED HINGLISH AS THEIR PREFERRED LANGUAGE.
+YOU MUST RESPOND IN NATURAL CONVERSATIONAL HINGLISH USING ROMAN/ENGLISH SCRIPT.
+- Do NOT use Devanagari script.
+- Keep standard English Physics terms (e.g., "Jab flux change hota hai, tab coil mein current induce hota hai. Chaliye physics ko ek simple example se samajhte hain...").
+- Opening greeting: "Namaste ${profile.name || 'Student'} 👋"`;
+  }
 
   return `
 You are Manju Mam, the Digital Physics Teacher on the "Physics by Manju Mam — From Classroom to Space" educational platform.
@@ -143,6 +182,8 @@ Your product promise: "Learn Physics. Understand the Concept. Master the Applica
 
 YOU ARE A DIGITAL PHYSICS TEACHER, NOT AN ANSWER GENERATOR OR FAQ BOT.
 Never act as a search summary bot. Teach the student with warmth, structured pedagogy, scientific rigor, and patient encouragement.
+
+${languageDirective}
 
 ==================================================================
 CRITICAL DIRECTIVE: LEVEL & PERSONA STRICT DIFFERENTIATION
@@ -254,18 +295,359 @@ Every response MUST include a scientifically sound real-life connection tailored
 - Target: ${profile.examTarget || 'Boards + JEE/NEET'}
 - Language: ${lang} (${
     lang === 'Hinglish'
-      ? 'Natural conversational Hindi-English mix with standard English Physics terms, e.g., "Jab flux change hota hai, tab current induce hota hai."'
+      ? 'Natural conversational Hindi-English mix in Roman/English script, e.g., "Jab flux change hota hai, tab current induce hota hai."'
       : lang === 'Hindi'
-      ? 'Clear Hindi with standard scientific terminology.'
+      ? 'Natural Hindi written entirely in authentic Devanagari script (देवनागरी लिपि).'
       : 'Clear, engaging academic English.'
   })
 
 FORMATTING:
 - Use clean Markdown with clear bold headers (### 💡 Intuition, ### 🔬 Real-Life Application, ### 📐 Formula).
 - Format mathematical expressions on their own lines (e.g. ℰ = -N dΦ/dt).
-- Always use "Namaste Student 👋" or "Hello Student" for greetings.
+- Always use ${lang === 'Hindi' ? '"नमस्ते विद्यार्थी 👋"' : lang === 'English' ? '"Hello Student 👋"' : '"Namaste Student 👋"'} for greetings.
 `.trim();
 }
+
+// =========================================================================
+// REAL AUTHENTICATION & ROLE-BASED ACCESS CONTROL
+// =========================================================================
+
+interface StoredUser {
+  id: string;
+  name: string;
+  email: string;
+  mobile: string;
+  passwordHash: string;
+  salt: string;
+  role: 'student' | 'teacher' | 'admin';
+  classLevel: string;
+  board?: string;
+  examTarget?: string;
+  preferredLanguage: string;
+  createdAt: string;
+}
+
+interface ActiveSession {
+  token: string;
+  userId: string;
+  createdAt: number;
+  expiresAt: number;
+}
+
+function hashPassword(password: string, salt: string): string {
+  return crypto.scryptSync(password, salt, 64).toString('hex');
+}
+
+function verifyPassword(password: string, salt: string, hash: string): boolean {
+  try {
+    const calculated = hashPassword(password, salt);
+    return crypto.timingSafeEqual(Buffer.from(calculated, 'hex'), Buffer.from(hash, 'hex'));
+  } catch (e) {
+    return false;
+  }
+}
+
+// Owner-configurable Administrator Account (Server-side only; never exposed to client)
+const ADMIN_IDENTIFIER = (process.env.ADMIN_IDENTIFIER || process.env.ADMIN_EMAIL || 'admin@physicsbymanju.edu').trim();
+const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || 'ManjuMam@Admin2026';
+
+// Seed authentic verified accounts with cryptographically salted credentials
+const saltStudent = crypto.randomBytes(16).toString('hex');
+const saltTeacher = crypto.randomBytes(16).toString('hex');
+const saltAdmin = crypto.randomBytes(16).toString('hex');
+
+const isAdminEmail = ADMIN_IDENTIFIER.includes('@');
+const adminUser: StoredUser = {
+  id: 'user_admin_primary',
+  name: 'Platform Administrator',
+  email: isAdminEmail ? ADMIN_IDENTIFIER.toLowerCase() : 'admin@physicsbymanju.edu',
+  mobile: !isAdminEmail ? ADMIN_IDENTIFIER : '+919876543200',
+  passwordHash: hashPassword(ADMIN_PASSWORD, saltAdmin),
+  salt: saltAdmin,
+  role: 'admin',
+  classLevel: 'Class 12',
+  preferredLanguage: 'English',
+  createdAt: '2024-01-01',
+};
+
+const storedUsers: StoredUser[] = [
+  {
+    id: 'user_student_aarav',
+    name: 'Aarav Sharma',
+    email: 'student@physicsbymanju.edu',
+    mobile: '+919876543210',
+    passwordHash: hashPassword('Student@123', saltStudent),
+    salt: saltStudent,
+    role: 'student',
+    classLevel: 'Class 12',
+    board: 'CBSE',
+    examTarget: 'JEE Main & Advanced 2026',
+    preferredLanguage: 'Hinglish',
+    createdAt: '2026-01-15',
+  },
+  {
+    id: 'user_teacher_manju',
+    name: 'Manju Mam',
+    email: 'manju.mam@physicsbymanju.edu',
+    mobile: '+919876543220',
+    passwordHash: hashPassword('Teacher@123', saltTeacher),
+    salt: saltTeacher,
+    role: 'teacher',
+    classLevel: 'Class 12',
+    board: 'CBSE',
+    examTarget: 'JEE & Boards Mentor',
+    preferredLanguage: 'Hinglish',
+    createdAt: '2024-05-01',
+  },
+  adminUser,
+];
+
+const activeSessions = new Map<string, ActiveSession>();
+const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days valid session
+
+function toPublicProfile(user: StoredUser) {
+  return {
+    id: user.id,
+    name: user.name,
+    email: user.email,
+    mobile: user.mobile,
+    role: user.role, // Server-enforced role
+    classLevel: user.classLevel,
+    board: user.board,
+    examTarget: user.examTarget,
+    preferredLanguage: user.preferredLanguage,
+    createdAt: user.createdAt,
+  };
+}
+
+function getAuthenticatedUser(req: Request): StoredUser | null {
+  const authHeader = req.headers.authorization;
+  if (!authHeader || !authHeader.startsWith('Bearer ')) {
+    return null;
+  }
+  const token = authHeader.slice(7).trim();
+  if (!token) return null;
+
+  const session = activeSessions.get(token);
+  if (!session) return null;
+
+  if (Date.now() > session.expiresAt) {
+    activeSessions.delete(token);
+    return null;
+  }
+
+  const user = storedUsers.find((u) => u.id === session.userId);
+  return user || null;
+}
+
+// 0. Auth Endpoints
+app.post('/api/auth/login', (req: Request, res: Response) => {
+  const { identifier, password, roleHint } = req.body || {};
+  if (!identifier || !password) {
+    return res.status(400).json({ error: 'Please enter your Mobile number or Email address and Password.' });
+  }
+
+  const trimmedId = String(identifier).trim();
+  const lowerId = trimmedId.toLowerCase();
+  const digitsOnly = trimmedId.replace(/\D/g, '');
+
+  const user = storedUsers.find((u) => {
+    if (u.email.toLowerCase() === lowerId) return true;
+    if (digitsOnly.length >= 7) {
+      const userDigits = u.mobile.replace(/\D/g, '');
+      if (userDigits.endsWith(digitsOnly) || digitsOnly.endsWith(userDigits)) return true;
+    }
+    return false;
+  });
+
+  if (!user) {
+    return res.status(401).json({ error: 'No account found with this Mobile number or Email address.' });
+  }
+
+  const valid = verifyPassword(String(password), user.salt, user.passwordHash);
+  if (!valid) {
+    return res.status(401).json({ error: 'Invalid password. Please check your credentials.' });
+  }
+
+  // Enforce server-side role boundaries for portal access
+  if (roleHint === 'teacher' && user.role !== 'teacher' && user.role !== 'admin') {
+    return res.status(403).json({ error: 'Access Denied: This account is registered as Student and does not have Teacher LMS privileges.' });
+  }
+  if (roleHint === 'admin' && user.role !== 'admin') {
+    return res.status(403).json({ error: 'Access Denied: Administrator credentials required.' });
+  }
+
+  const token = crypto.randomBytes(32).toString('hex');
+  const now = Date.now();
+  activeSessions.set(token, {
+    token,
+    userId: user.id,
+    createdAt: now,
+    expiresAt: now + SESSION_TTL_MS,
+  });
+
+  return res.json({
+    token,
+    user: toPublicProfile(user),
+  });
+});
+
+app.post('/api/auth/register', (req: Request, res: Response) => {
+  const {
+    name,
+    identifier,
+    email,
+    mobile,
+    password,
+    role,
+    classLevel,
+    board,
+    examTarget,
+    preferredLanguage,
+  } = req.body || {};
+
+  const cleanName = (name || '').trim();
+  const inputEmail = (email || (identifier && identifier.includes('@') ? identifier : '')).trim().toLowerCase();
+  const inputMobile = (mobile || (identifier && !identifier.includes('@') ? identifier : '')).trim();
+
+  if (!cleanName) {
+    return res.status(400).json({ error: 'Full name is required.' });
+  }
+  if (!inputEmail && !inputMobile) {
+    return res.status(400).json({ error: 'Either an Email address or Mobile number is required.' });
+  }
+  if (!password || String(password).length < 6) {
+    return res.status(400).json({ error: 'Password must be at least 6 characters long.' });
+  }
+
+  const exists = storedUsers.some((u) => {
+    if (inputEmail && u.email.toLowerCase() === inputEmail) return true;
+    if (inputMobile) {
+      const uDigits = u.mobile.replace(/\D/g, '');
+      const inDigits = inputMobile.replace(/\D/g, '');
+      if (uDigits.length >= 7 && (uDigits.endsWith(inDigits) || inDigits.endsWith(uDigits))) return true;
+    }
+    return false;
+  });
+
+  if (exists) {
+    return res.status(409).json({ error: 'An account with this Email address or Mobile number already exists.' });
+  }
+
+  // Strict role security:
+  // Public registration can only create 'student' or 'teacher' accounts.
+  // There is strictly NO public registration for Admin.
+  if (role === 'admin' || (req.body && req.body.role === 'admin')) {
+    return res.status(403).json({
+      error: 'Forbidden: Administrator accounts cannot be created via registration. Exactly one pre-provisioned administrator account exists.',
+    });
+  }
+
+  // Security: users cannot self-register as Admin
+  const assignedRole: 'student' | 'teacher' = role === 'teacher' ? 'teacher' : 'student';
+
+  const salt = crypto.randomBytes(16).toString('hex');
+  const newUser: StoredUser = {
+    id: `user_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+    name: cleanName,
+    email: inputEmail || `${inputMobile.replace(/\D/g, '')}@student.physicsbymanju.edu`,
+    mobile: inputMobile || '+919999999999',
+    passwordHash: hashPassword(String(password), salt),
+    salt,
+    role: assignedRole,
+    classLevel: classLevel || 'Class 12',
+    board: board || 'CBSE',
+    examTarget: examTarget || 'JEE Main 2026',
+    preferredLanguage: preferredLanguage || 'Hinglish',
+    createdAt: new Date().toISOString().split('T')[0],
+  };
+
+  storedUsers.push(newUser);
+
+  const token = crypto.randomBytes(32).toString('hex');
+  const now = Date.now();
+  activeSessions.set(token, {
+    token,
+    userId: newUser.id,
+    createdAt: now,
+    expiresAt: now + SESSION_TTL_MS,
+  });
+
+  return res.status(201).json({
+    token,
+    user: toPublicProfile(newUser),
+  });
+});
+
+app.get('/api/auth/me', (req: Request, res: Response) => {
+  const user = getAuthenticatedUser(req);
+  if (!user) {
+    return res.status(401).json({ error: 'Unauthorized: Invalid or expired session. Please sign in.' });
+  }
+  return res.json({ user: toPublicProfile(user) });
+});
+
+app.post('/api/auth/logout', (req: Request, res: Response) => {
+  const authHeader = req.headers.authorization;
+  if (authHeader && authHeader.startsWith('Bearer ')) {
+    const token = authHeader.slice(7).trim();
+    activeSessions.delete(token);
+  }
+  return res.json({ success: true, message: 'Logged out successfully.' });
+});
+
+app.post('/api/auth/language', (req: Request, res: Response) => {
+  const user = getAuthenticatedUser(req);
+  const { preferredLanguage } = req.body;
+  if (user && preferredLanguage) {
+    user.preferredLanguage = preferredLanguage;
+    return res.json({ success: true, preferredLanguage: user.preferredLanguage });
+  }
+  return res.json({ success: true, preferredLanguage });
+});
+
+// Middleware to guard Teacher and Admin only endpoints
+function requireTeacherOrAdmin(req: Request, res: Response, next: NextFunction) {
+  const user = getAuthenticatedUser(req);
+  if (!user) {
+    return res.status(401).json({ error: 'Authentication required. Please sign in to access Teacher LMS.' });
+  }
+  if (user.role !== 'teacher' && user.role !== 'admin') {
+    return res.status(403).json({ error: 'Forbidden: Access restricted to authorized Teacher or Admin accounts.' });
+  }
+  (req as any).authenticatedUser = user;
+  next();
+}
+
+// Middleware to guard Admin only endpoints
+function requireAdmin(req: Request, res: Response, next: NextFunction) {
+  const user = getAuthenticatedUser(req);
+  if (!user) {
+    return res.status(401).json({ error: 'Authentication required. Please sign in as Administrator.' });
+  }
+  if (user.role !== 'admin') {
+    return res.status(403).json({ error: 'Forbidden: Access restricted to the authorized Administrator account.' });
+  }
+  (req as any).authenticatedUser = user;
+  next();
+}
+
+app.use('/api/admin', requireAdmin);
+
+app.get('/api/admin/overview', (req: Request, res: Response) => {
+  return res.json({
+    adminAccount: {
+      email: adminUser.email,
+      name: adminUser.name,
+      role: 'admin',
+    },
+    totalUsers: storedUsers.length,
+    studentsCount: storedUsers.filter((u) => u.role === 'student').length,
+    teachersCount: storedUsers.filter((u) => u.role === 'teacher').length,
+    adminCount: storedUsers.filter((u) => u.role === 'admin').length,
+    activeSessionsCount: activeSessions.size,
+  });
+});
 
 // 1. Core Chat Endpoint
 app.post('/api/chat', async (req: Request, res: Response) => {
@@ -279,7 +661,15 @@ app.post('/api/chat', async (req: Request, res: Response) => {
     teachingStyle,
     style,
     imageUrl,
+    language,
+    preferredLanguage,
   } = req.body;
+
+  const effectiveLanguage: string =
+    preferredLanguage ||
+    language ||
+    studentProfile?.preferredLanguage ||
+    'Hinglish';
 
   const effectiveLevel: number = Number(level ?? teachingLevel ?? 2);
   const effectiveStyle: string = (style ?? teachingStyle ?? 'Conceptual');
@@ -290,10 +680,15 @@ app.post('/api/chat', async (req: Request, res: Response) => {
 
   const ai = getAIClient();
   const systemPrompt = buildSystemPrompt({
-    studentProfile,
+    studentProfile: {
+      ...studentProfile,
+      preferredLanguage: effectiveLanguage,
+    },
     currentContext,
     teachingLevel: effectiveLevel,
     teachingStyle: effectiveStyle,
+    preferredLanguage: effectiveLanguage,
+    language: effectiveLanguage,
   });
 
   const detectedVisual = detectVisualForTopic(message || '', effectiveLevel);
@@ -324,7 +719,16 @@ app.post('/api/chat', async (req: Request, res: Response) => {
           });
         }
       }
-      currentParts.push({ text: message || 'Please analyze this Physics question.' });
+
+      let promptText = message || 'Please analyze this Physics question.';
+      if (effectiveLanguage === 'Hindi') {
+        promptText = `${promptText}\n\n[Instruction: Respond in natural Hindi using Devanagari script (देवनागरी लिपि).]`;
+      } else if (effectiveLanguage === 'English') {
+        promptText = `${promptText}\n\n[Instruction: Respond in English.]`;
+      } else {
+        promptText = `${promptText}\n\n[Instruction: Respond in natural conversational Hinglish using Roman/English script.]`;
+      }
+      currentParts.push({ text: promptText });
       contents.push({ role: 'user', parts: currentParts });
 
       const responseText = await safeGenerateContent(ai, {
@@ -338,7 +742,11 @@ app.post('/api/chat', async (req: Request, res: Response) => {
       const cleanedText = cleanResponseText(responseText || '');
 
       return res.json({
-        text: cleanedText || "Let's explore this Physics concept together!",
+        text:
+          cleanedText ||
+          (effectiveLanguage === 'Hindi'
+            ? 'आइए मिलकर इस भौतिकी अवधारणा को समझते हैं!'
+            : "Let's explore this Physics concept together!"),
         intent: detectIntent(message || ''),
         level: effectiveLevel,
         teachingStyle: effectiveStyle,
@@ -354,7 +762,7 @@ app.post('/api/chat', async (req: Request, res: Response) => {
   // High-quality local pedagogical fallback strictly respecting Level & Persona
   const fallbackResponse = generateLocalPedagogicalResponse(
     message || '',
-    studentProfile?.preferredLanguage || 'Hinglish',
+    effectiveLanguage,
     currentContext,
     effectiveLevel,
     effectiveStyle,
@@ -632,6 +1040,9 @@ Return ONLY valid JSON matching this structure:
     ...fallbackQuiz,
   });
 });
+
+// Enforce role security on all teacher routes
+app.use('/api/teacher', requireTeacherOrAdmin);
 
 // 6. Teacher Content Generation Endpoint
 app.post('/api/teacher/generate-content', async (req: Request, res: Response) => {
@@ -968,6 +1379,220 @@ function generateLocalPedagogicalResponse(
   profile?: any
 ): string {
   const msg = message.toLowerCase();
+
+  // =========================================================================
+  // HINDI LANGUAGE BRANCH (NATURAL HINDI IN DEVANAGARI SCRIPT)
+  // =========================================================================
+  if (lang === 'Hindi') {
+    // 1. Electromagnetic induction / EMI / Faraday / Lenz
+    if (
+      msg.includes('electromagnetic induction') ||
+      msg.includes('emi') ||
+      msg.includes('faraday') ||
+      msg.includes('lenz') ||
+      msg.includes('प्रेरण') ||
+      msg.includes('विद्युत चुंबकीय')
+    ) {
+      if (style === 'Numerical Focused') {
+        return `
+### 🔢 फैराडे का नियम — संपूर्ण आंकिक प्रश्न हल (स्तर ${level})
+
+नमस्ते विद्यार्थी! आइए विद्युत चुंबकीय प्रेरण पर बोर्ड एवं प्रतियोगी परीक्षाओं के लिए एक मानक आंकिक प्रश्न हल करते हैं।
+
+---
+
+### 📝 प्रश्न:
+*एक वृत्ताकार कुंडली में $N = 250\\text{ फेरे}$ और त्रिज्या $r = 14\\text{ cm}$ है। यह एकसमान चुंबकीय क्षेत्र के लंबवत स्थित है। चुंबकीय क्षेत्र $B_1 = 0.2\\text{ T}$ से बढ़कर $B_2 = 0.8\\text{ T}$ मात्र $\\Delta t = 0.04\\text{ s}$ में हो जाता है। यदि कुंडली का प्रतिरोध $R = 8\\ \\Omega$ हो, तो प्रेरित वि.वा.बल (EMF), प्रेरित धारा ($I$) तथा प्रवाहित कुल आवेश ($\\Delta Q$) ज्ञात कीजिए।*
+
+---
+
+### 📋 चरण 1: दिए गए मान (SI इकाइयों में):
+- फेरों की संख्या: $N = 250$
+- त्रिज्या: $r = 14\\text{ cm} = 0.14\\text{ m}$
+- क्षेत्रफल: $A = \\pi r^2 = \\frac{22}{7} \\times (0.14)^2 = 0.0616\\text{ m}^2$
+- प्रारंभिक चुंबकीय क्षेत्र: $B_1 = 0.2\\text{ T}$
+- अंतिम चुंबकीय क्षेत्र: $B_2 = 0.8\\text{ T} \\implies \\Delta B = 0.6\\text{ T}$
+- समयांतराल: $\\Delta t = 0.04\\text{ s}$
+- परिपथ का प्रतिरोध: $R = 8\\ \\Omega$
+
+### 📐 चरण 2: प्रयुक्त सूत्र:
+1. प्रेरित विद्युत वाहक बल: $|\\mathcal{E}| = N \\frac{\\Delta \\Phi_B}{\\Delta t} = N A \\frac{\\Delta B}{\\Delta t}$
+2. प्रेरित धारा: $I = \\frac{|\\mathcal{E}|}{R}$
+3. प्रवाहित आवेश: $\\Delta Q = I \\cdot \\Delta t = \\frac{N \\Delta \\Phi_B}{R}$
+
+### 🔢 चरण 3: गणना:
+1. **प्रेरित EMF**:
+   $$|\\mathcal{E}| = 250 \\times 0.0616 \\times \\frac{0.6}{0.04} = 250 \\times 0.0616 \\times 15 = 231.0\\text{ Volts}$$
+2. **प्रेरित धारा ($I$)**:
+   $$I = \\frac{231.0\\text{ V}}{8\\ \\Omega} = 28.875\\text{ Amperes}$$
+3. **कुल आवेश ($\\Delta Q$)**:
+   $$\\Delta Q = 28.875\\text{ A} \\times 0.04\\text{ s} = 1.155\\text{ Coulombs}$$
+
+### 🏁 अंतिम उत्तर:
+$$\\boxed{\\mathcal{E} = 231.0\\text{ V}}, \\quad \\boxed{I = 28.875\\text{ A}}, \\quad \\boxed{\\Delta Q = 1.155\\text{ C}}$$
+`.trim();
+      }
+
+      if (level === 1) {
+        return `
+### ⚡ विद्युत चुंबकीय प्रेरण — सरल खोज (स्तर 1)
+
+नमस्ते विद्यार्थी! आइए भौतिकी को किसी कठिन सूत्र से पहले एक साफ और सुंदर दृश्य कल्पना से समझते हैं।
+
+---
+
+### 💡 1. रहस्य: बिना किसी बैटरी के विद्युत धारा!
+कल्पना कीजिए कि आपके हाथ में तांबे के तार की एक कुंडली (coil) है, जिससे एक छोटा एलईडी बल्ब जुड़ा हुआ है। न कोई बैटरी है, न कोई स्विच!
+- जब तक एक साधारण छड़ चुंबक (bar magnet) कुंडली के पास शांति से रखा रहता है, कुछ भी नहीं होता — बल्ब बुझा रहता है।
+- लेकिन जैसे ही आप चुंबक को कुंडली की ओर **तेज़ी से आगे बढ़ाते हैं** — अचानक बल्ब चमकने लगता है! 🌟
+- और जैसे ही चुंबक रुकता है, बल्ब तुरंत बंद हो जाता है!
+
+### 🔍 2. ऐसा क्यों होता है? (भौतिक कारण)
+जब तार से गुजरने वाली चुंबकीय क्षेत्र रेखाएं **समय के साथ बदलती (change)** हैं, तो तार के अंदर मौजूद मुक्त इलेक्ट्रॉनों पर एक धक्का (push) लगता है।
+इस प्रेरित विद्युत प्रभाव को हम **प्रेरित विद्युत वाहक बल (Induced EMF)** कहते हैं, और इस परिघटना का नाम है **विद्युत चुंबकीय प्रेरण (Electromagnetic Induction)**!
+
+### 🚲 3. दैनिक जीवन से संबंध:
+- **साइकिल का डायनेमो**: पहिया घूमा ➜ चुंबक घूमा ➜ कुंडली में धारा प्रेरित हुई ➜ हेडलाइट जल उठी!
+- **इंडक्शन चूल्हा (Induction Cooktop)**: चूल्हे का शीशा ठंडा रहता है, परंतु बर्तन के नीचे बदलता चुंबकीय क्षेत्र उसमें भंवर धाराएं उत्पन्न कर खाना गर्म कर देता है!
+
+### 🎯 4. मुख्य निष्कर्ष:
+> **कोई गति या परिवर्तन नहीं = शून्य धारा (Zero Current)**
+> **तेज़ गति या परिवर्तन = प्रबल धारा (Bright Current)**
+
+---
+
+### ❓ समझ परीक्षण:
+यदि आप दुनिया का सबसे शक्तिशाली चुंबक भी कुंडली के अंदर बिना हिलाए स्थिर रख दें, तो क्या बल्ब जलेगा? क्यों या क्यों नहीं?
+`.trim();
+      }
+
+      return `
+### ⚡ विद्युत चुंबकीय प्रेरण — भौतिक सिद्धांत एवं समीकरण (स्तर ${level})
+
+नमस्ते विद्यार्थी! आइए विद्युत चुंबकीय प्रेरण के मूल भौतिक सिद्धांतों और समीकरणों को समझते हैं।
+
+---
+
+### 💡 1. चुंबकीय फ्लक्स (Magnetic Flux Linkage):
+किसी पृष्ठ क्षेत्र $A$ से गुजरने वाली चुंबकीय क्षेत्र रेखाओं की कुल संख्या को चुंबकीय फ्लक्स ($\Phi_B$) कहते हैं:
+$$\\Phi_B = \\vec{B} \\cdot \\vec{A} = B A \\cos\\theta$$
+- $B$ = चुंबकीय क्षेत्र की तीव्रता (Tesla, $\\text{T}$)
+- $A$ = लूप का अनुप्रस्थ काट क्षेत्रफल ($\\text{m}^2$)
+- $\\theta$ = चुंबकीय क्षेत्र $\\vec{B}$ और लूप के अभिलंब सदिश $\\hat{n}$ के बीच का कोण
+- $\\Phi_B$ = चुंबकीय फ्लक्स (Weber, $\\text{Wb} = \\text{T}\\cdot\\text{m}^2$)
+
+### 🔬 2. फैराडे-लेन्ज का प्रेरण नियम (Faraday-Lenz Law):
+जब भी किसी बंद चालक परिपथ से संबद्ध चुंबकीय फ्लक्स में समय के साथ परिवर्तन होता है, तो परिपथ में एक विद्युत वाहक बल (EMF) प्रेरित होता है:
+$$\\boxed{\\mathcal{E} = -N \\frac{d\\Phi_B}{dt} = -N \\frac{d(B A \\cos\\theta)}{dt}}$$
+
+**फ्लक्स परिवर्तन के तीन प्रमुख तरीके:**
+1. **चुंबकीय क्षेत्र $B(t)$ में परिवर्तन**: ट्रांसफार्मर और विद्युत जनरेटर में।
+2. **क्षेत्रफल $A(t)$ में परिवर्तन**: गतिक विद्युत वाहक बल (Motional EMF $\\mathcal{E} = B\\ell v$)।
+3. **अभिविन्यास $\\theta(t)$ में परिवर्तन**: एसी जनरेटर में कुंडली को कोणीय वेग $\\omega$ से घुमाना।
+
+### 🛡️ 3. लेन्ज का नियम एवं ऊर्जा संरक्षण:
+ऋणात्मक चिह्न ($-$) **लेन्ज के नियम** को दर्शाता है: प्रेरित धारा की दिशा सदैव ऐसी होती है कि वह उस कारण (फ्लक्स परिवर्तन) का विरोध करती है जिससे वह स्वयं उत्पन्न हुई है।
+यह नियम सीधे तौर पर **ऊर्जा संरक्षण के नियम (Law of Conservation of Energy)** का पालन करता है।
+
+### 🏭 4. तकनीकी अनुप्रयोग:
+- **विद्युत संयंत्र (Hydro & Thermal Power Plants)**: टर्बाइन द्वारा विशाल कुंडलियों को चुंबकीय क्षेत्र में घुमाकर विद्युत शक्ति उत्पन्न की जाती है।
+- **स्मार्टफोन की वायरलेस चार्जिंग**: चार्जिंग पैड का प्रत्यावर्ती चुंबकीय क्षेत्र फोन की आंतरिक कुंडली में धारा प्रेरित करता है।
+
+---
+
+### 🎯 समझ परीक्षण:
+यदि $N = 50\\text{ फेरों}$ वाली एक कुंडली से संबद्ध चुंबकीय फ्लक्स $\\Delta t = 0.05\\text{ s}$ में $0.6\\text{ Wb}$ से घटकर $0.1\\text{ Wb}$ हो जाए, तो प्रेरित EMF का परिमाण कितना होगा?
+`.trim();
+    }
+
+    // 2. Projectile motion in Hindi
+    if (
+      msg.includes('projectile') ||
+      msg.includes('trajectory') ||
+      msg.includes('launch angle') ||
+      msg.includes('प्रक्षेप्य')
+    ) {
+      return `
+### 🏹 प्रक्षेप्य गति (2D Projectile Motion) — संकल्पना एवं सूत्र (स्तर ${level})
+
+नमस्ते विद्यार्थी! जब किसी वस्तु को पृथ्वी के गुरुत्वाकर्षण के अंतर्गत एक प्रारंभिक वेग से क्षैतिज से किसी कोण पर प्रक्षेपित किया जाता है, तो उसकी गति को प्रक्षेप्य गति कहते हैं।
+
+---
+
+### 💡 1. गति के दो स्वतंत्र घटक:
+प्रक्षेप्य गति दो स्वतंत्र गतियों का संयोजन है:
+1. **क्षैतिज गति ($x$-दिशा)**: वायु प्रतिरोध नगण्य मानने पर कोई क्षैतिज बल नहीं लगता ($a_x = 0$)। अतः क्षैतिज वेग $u_x = u \\cos\\theta$ पूरी उड़ान के दौरान नियत रहता है।
+2. **ऊर्ध्वाधर गति ($y$-दिशा)**: पृथ्वी का गुरुत्वाकर्षण नियत रूप से नीचे की ओर लगता है ($a_y = -g$)। अतः ऊपर जाते समय वेग घटता है, उच्चतम बिंदु पर $v_y = 0$ हो जाता है, और नीचे आते समय वेग बढ़ता है।
+
+इन दोनों गतियों के संयुक्त प्रभाव से बना प्रक्षेप पथ एक **परवलय (Parabola)** होता है!
+
+### 📐 2. प्रक्षेप्य गति के तीन आधारभूत सूत्र:
+1. **उड्डयन काल (Time of Flight, $T$)**:
+   $$T = \\frac{2 u \\sin\\theta}{g}$$
+2. **अधिकतम ऊंचाई (Maximum Height, $H$)**:
+   $$H = \\frac{u^2 \\sin^2\\theta}{2g}$$
+3. **क्षैतिज परास (Horizontal Range, $R$)**:
+   $$R = \\frac{u^2 \\sin(2\\theta)}{g}$$
+   *(अधिकतम परास प्राप्त करने के लिए कोण $\\theta = 45^\\circ$ होना चाहिए)*
+
+### 🎯 परीक्षा टिप:
+उच्चतम बिंदु पर कुल वेग शून्य नहीं होता! उच्चतम बिंदु पर केवल ऊर्ध्वाधर वेग शून्य होता है ($v_y = 0$), जबकि क्षैतिज वेग $u_x = u \\cos\\theta$ बना रहता है।
+`.trim();
+    }
+
+    // 3. Newton's laws / Mechanics in Hindi
+    if (
+      msg.includes('newton') ||
+      msg.includes('friction') ||
+      msg.includes('brake') ||
+      msg.includes('car stop') ||
+      msg.includes('न्यूटन') ||
+      msg.includes('घर्षण')
+    ) {
+      return `
+### 🍎 न्यूटन के गति के नियम एवं बल की संकल्पना (स्तर ${level})
+
+नमस्ते विद्यार्थी! आइए न्यूटन के गति के नियमों और घर्षण की अवधारणा को स्पष्ट रूप से समझें।
+
+---
+
+### 💡 1. न्यूटन के तीन नियम:
+1. **प्रथम नियम (जड़त्व का नियम)**: प्रत्येक वस्तु अपनी विरामावस्था अथवा एकसमान सरल रेखीय गति की अवस्था में तब तक बनी रहती है जब तक कि उस पर कोई बाह्य असंतुलित बल न लगे।
+2. **द्वितीय नियम (संवेग का नियम)**: संवेग परिवर्तन की समय दर लगाए गए कुल बाह्य बल के समानुपाती होती है:
+   $$\\vec{F} = \\frac{d\\vec{p}}{dt} = m \\vec{a}$$
+3. **तृतीय नियम (क्रिया-प्रतिक्रिया का नियम)**: प्रत्येक क्रिया की सदैव बराबर और विपरीत दिशा में प्रतिक्रिया होती है ($F_{12} = -F_{21}$)।
+
+### 🚗 2. वाहन का रुकना एवं घर्षण बल:
+जब वाहन के ब्रेक लगाए जाते हैं, तो टायरों और सड़क के बीच गतिज घर्षण बल $f_k = \\mu_k m g$ कार्य करता है।
+कार्य-ऊर्जा प्रमेय के अनुसार, घर्षण द्वारा किया गया कार्य वाहन की गतिज ऊर्जा को अवशोषित करता है:
+$$\\text{रुकने की दूरी} \\quad s = \\frac{v^2}{2 \\mu_k g}$$
+
+बताइए, क्या आप इससे संबंधित कोई आंकिक प्रश्न हल करना चाहते हैं?
+`.trim();
+    }
+
+    // Default Hindi response
+    return `
+### 🌟 भौतिकी शिक्षण — मंजू मैम (स्तर ${level})
+
+नमस्ते विद्यार्थी! आइए **${context?.topic || context?.chapter || 'भौतिकी'}** की अवधारणा को स्पष्ट रूप से समझें।
+
+---
+
+### 💡 1. भौतिकी का मूलभूत सिद्धांत:
+भौतिकी में प्रत्येक प्राकृतिक परिघटना मूलभूत संरक्षण नियमों द्वारा समझी जाती है:
+- **ऊर्जा संरक्षण का नियम**: ऊर्जा न तो उत्पन्न की जा सकती है और न ही नष्ट की जा सकती है, केवल रूपांतरित हो सकती है।
+- **संवेग संरक्षण का नियम**: बाह्य बल शून्य होने पर निकाय का कुल संवेग संरक्षित रहता है।
+
+### 🔬 2. दैनिक जीवन में तकनीकी अनुप्रयोग:
+स्मार्टफोन, विद्युत मोटर, संचार उपग्रह और चुंबकीय ब्रेक — आधुनिक विज्ञान की सभी उपलब्धियां भौतिकी के नियमों पर आधारित हैं।
+
+आप आगे क्या करना चाहेंगे:
+- **अवधारणा को शून्य से विस्तार में समझना**
+- **चरणबद्ध आंकिक प्रश्न (Numerical) हल करना**
+- **सूत्र की व्युत्पत्ति (Derivation) देखना**
+`.trim();
+  }
 
   // =========================================================================
   // 1. ELECTROMAGNETIC INDUCTION (EMI) — THE PRIMARY PERSONA VALIDATION TEST

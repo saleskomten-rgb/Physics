@@ -120,21 +120,21 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
 
             <form
               onSubmit={handleQuickSubmit}
-              className="relative flex items-center bg-slate-950/80 border border-slate-700/80 hover:border-amber-500/50 focus-within:border-amber-500 rounded-2xl p-2 shadow-2xl transition"
+              className="relative flex items-center bg-slate-950/80 border border-slate-700/80 hover:border-amber-500/50 focus-within:border-amber-500 rounded-2xl p-1.5 sm:p-2 shadow-2xl transition max-w-full"
             >
               <input
                 type="text"
                 value={quickInput}
                 onChange={(e) => setQuickInput(e.target.value)}
-                placeholder="Ask anything about Physics... e.g., 'Teach me electromagnetic induction from zero' or 'Why does a car stop when brakes are applied?'"
-                className="w-full bg-transparent px-3 py-2 text-xs sm:text-sm text-slate-100 placeholder-slate-500 focus:outline-none"
+                placeholder="Ask anything about Physics... e.g., 'Teach me electromagnetic induction from zero'"
+                className="flex-1 min-w-0 bg-transparent px-2.5 sm:px-3 py-2 text-xs sm:text-sm text-slate-100 placeholder-slate-500 focus:outline-none"
               />
 
-              <div className="flex items-center gap-1.5 shrink-0 pr-1">
+              <div className="flex items-center gap-1 sm:gap-1.5 shrink-0 pr-0.5 sm:pr-1">
                 <button
                   type="button"
                   onClick={() => onNavigate('ai-tutor', { promptImage: true })}
-                  className="p-2 rounded-xl text-slate-400 hover:text-amber-300 hover:bg-slate-800 transition"
+                  className="p-1.5 sm:p-2 rounded-xl text-slate-400 hover:text-amber-300 hover:bg-slate-800 transition shrink-0"
                   title="Upload Question Image"
                 >
                   <Camera className="w-4 h-4" />
@@ -143,7 +143,7 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
                 <button
                   type="button"
                   onClick={handleVoiceInput}
-                  className={`p-2 rounded-xl transition ${
+                  className={`p-1.5 sm:p-2 rounded-xl transition shrink-0 ${
                     isListening
                       ? 'bg-rose-500 text-white animate-ping'
                       : 'text-slate-400 hover:text-indigo-300 hover:bg-slate-800'
@@ -156,10 +156,10 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
                 <button
                   type="submit"
                   disabled={!quickInput.trim()}
-                  className="px-3.5 py-2 rounded-xl bg-gradient-to-r from-amber-500 to-orange-500 hover:from-amber-400 hover:to-orange-400 text-slate-950 font-bold text-xs flex items-center gap-1.5 shadow-md shadow-amber-500/20 disabled:opacity-50 disabled:cursor-not-allowed transition"
+                  className="px-2.5 sm:px-3.5 py-2 rounded-xl bg-gradient-to-r from-amber-500 to-orange-500 hover:from-amber-400 hover:to-orange-400 text-slate-950 font-bold text-xs flex items-center gap-1 sm:gap-1.5 shadow-md shadow-amber-500/20 disabled:opacity-50 disabled:cursor-not-allowed transition shrink-0 whitespace-nowrap"
                 >
                   <span>Ask AI</span>
-                  <Send className="w-3.5 h-3.5" />
+                  <Send className="w-3.5 h-3.5 shrink-0" />
                 </button>
               </div>
             </form>
